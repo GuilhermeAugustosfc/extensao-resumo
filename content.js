@@ -578,6 +578,13 @@ function processVideoContainers() {
   );
   
   processContainers(richItemContainers, "a[href^='/watch?v=']");
+
+  // Terceira tentativa: Procurar por vídeos em yt-horizontal-list-renderer, lockup e ytLockupViewModelWrapper
+  const lockupViewModelContainers = document.querySelectorAll(
+    "yt-horizontal-list-renderer lockup:not(.ai-summary-button-added), yt-horizontal-list-renderer .ytLockupViewModelWrapper:not(.ai-summary-button-added), yt-horizontal-list-renderer yt-lockup-view-model:not(.ai-summary-button-added), lockup.ytLockupViewModelWrapper:not(.ai-summary-button-added), .ytLockupViewModelWrapper:not(.ai-summary-button-added), lockup:not(.ai-summary-button-added)"
+  );
+
+  processContainers(lockupViewModelContainers, ".yt-lockup-view-model-wiz__content-image, a[href*='/watch?v='], a[href*='watch']");
 }
 
 // Função auxiliar para processar contêineres com um seletor específico de thumbnail
@@ -591,29 +598,42 @@ function processContainers(containers, thumbnailSelector) {
         return;
       }
 
-      // Encontrar o thumbnail associado a este container usando o seletor específico
-      const thumbnailElement = container.querySelector(thumbnailSelector);
-      
+      // Encontrar o thumbnail associado a este container usando o seletor específico ou fallback
+      let thumbnailElement = container.querySelector(thumbnailSelector);
       if (!thumbnailElement) {
-        return;
+        thumbnailElement = container.querySelector("a[href*='/watch?v='], a[href*='watch?v='], .yt-lockup-view-model-wiz__content-image");
       }
-      
 
       // Extrair o ID do vídeo do link
       let videoId = null;
       
-      if (thumbnailElement.href) {
-        // Se for um elemento <a> com href
-        const match = thumbnailElement.href.match(/[?&]v=([^&]+)/);
-        if (match) {
-          videoId = match[1];
+      if (thumbnailElement) {
+        let href = thumbnailElement.href || thumbnailElement.getAttribute("href");
+        if (!href) {
+          const linkEl = thumbnailElement.querySelector("a") || thumbnailElement.closest("a");
+          if (linkEl) {
+            href = linkEl.href || linkEl.getAttribute("href");
+          }
         }
-      } else if (thumbnailElement.getAttribute("href")) {
-        // Se for um elemento com atributo href
-        const href = thumbnailElement.getAttribute("href");
-        const match = href.match(/[?&]v=([^&]+)/);
-        if (match) {
-          videoId = match[1];
+        if (href) {
+          const match = href.match(/[?&]v=([^&]+)/);
+          if (match) {
+            videoId = match[1];
+          }
+        }
+      }
+
+      // Se ainda não encontrou o videoId, procurar por qualquer link com watch?v= dentro do container
+      if (!videoId) {
+        const watchLink = container.querySelector("a[href*='/watch?v='], a[href*='watch?v=']");
+        if (watchLink) {
+          const href = watchLink.href || watchLink.getAttribute("href");
+          if (href) {
+            const match = href.match(/[?&]v=([^&]+)/);
+            if (match) {
+              videoId = match[1];
+            }
+          }
         }
       }
       
@@ -647,25 +667,41 @@ function processContainers(containers, thumbnailSelector) {
         </optgroup>
       `;
 
-      // Extrair o título do vídeo a partir do container da thumbnail
+      // Extrair o título do vídeo a partir do container
       let thumbnailVideoTitle = '';
-      const h3Title = container.querySelector('h3[title]');
-      if (h3Title) {
-        thumbnailVideoTitle = h3Title.getAttribute('title').trim();
+      
+      // 1. Tentar .ytLockupMetadataViewModelTitle (suporte a ytLockupViewModelWrapper)
+      const titleLink = container.querySelector('.ytLockupMetadataViewModelTitle, [class*="LockupMetadataViewModelTitle"]');
+      if (titleLink) {
+        const titleSpan = titleLink.querySelector('.ytAttributedStringHost, span[role="text"], span') || titleLink;
+        thumbnailVideoTitle = (titleSpan.textContent || titleLink.getAttribute('aria-label') || titleLink.textContent || '').trim();
       }
+
+      // 2. Tentar h3[title]
       if (!thumbnailVideoTitle) {
-        const titleLink = container.querySelector('.ytLockupMetadataViewModelTitle');
-        if (titleLink) {
-          const titleSpan = titleLink.querySelector('span[role="text"]') || titleLink;
-          thumbnailVideoTitle = (titleSpan.textContent || titleLink.getAttribute('aria-label') || '').trim();
+        const h3Title = container.querySelector('h3[title]');
+        if (h3Title) {
+          thumbnailVideoTitle = h3Title.getAttribute('title').trim();
         }
       }
+
+      // 3. Tentar #video-title
       if (!thumbnailVideoTitle) {
-        const videoTitleEl = container.querySelector('#video-title');
+        const videoTitleEl = container.querySelector('#video-title, #video-title-link');
         if (videoTitleEl) {
           thumbnailVideoTitle = (videoTitleEl.getAttribute('title') || videoTitleEl.textContent || '').trim();
         }
       }
+
+      // 4. Tentar outros seletores em lockup / view-models
+      if (!thumbnailVideoTitle) {
+        const wizTitle = container.querySelector('.yt-lockup-metadata-view-model-wiz__title, .yt-lockup-view-model-wiz__title');
+        if (wizTitle) {
+          thumbnailVideoTitle = (wizTitle.textContent || wizTitle.getAttribute('title') || '').trim();
+        }
+      }
+
+      // 5. Fallback para aria-label em links
       if (!thumbnailVideoTitle) {
         const anyLink = container.querySelector('a[aria-label]');
         if (anyLink) thumbnailVideoTitle = anyLink.getAttribute('aria-label').trim();
@@ -1897,7 +1933,7 @@ try {
 
 
     /* Estilos para o botão no contêiner do vídeo */
-    ytd-rich-item-renderer, ytd-compact-video-renderer, ytd-video-renderer, .yt-lockup-view-model-wiz {
+    ytd-rich-item-renderer, ytd-compact-video-renderer, ytd-video-renderer, .yt-lockup-view-model-wiz, lockup, .ytLockupViewModelWrapper, yt-lockup-view-model {
       position: relative !important;
     }
 
