@@ -639,7 +639,6 @@ function processContainers(containers, thumbnailSelector) {
           <option value="metaai">🔷 Meta AI</option>
         </optgroup>
         <optgroup label="── Voz ──">
-          <option value="live">🎙️ Gemini Live</option>
           <option value="aistudio">🎤 AI Studio Live</option>
         </optgroup>
         <optgroup label="── Outros ──">
@@ -648,33 +647,136 @@ function processContainers(containers, thumbnailSelector) {
         </optgroup>
       `;
 
-      // Adicionar select ao container
-      buttonsContainer.appendChild(aiSelect);
-
-      // Adicionar o container como filho direto do contêiner do vídeo
-      container.appendChild(buttonsContainer);
-      container.classList.add("ai-summary-button-added");
-
       // Extrair o título do vídeo a partir do container da thumbnail
-      // Tenta h3[title] (ytLockupMetadataViewModelHeadingReset), depois aria-label do link
       let thumbnailVideoTitle = '';
       const h3Title = container.querySelector('h3[title]');
       if (h3Title) {
         thumbnailVideoTitle = h3Title.getAttribute('title').trim();
       }
       if (!thumbnailVideoTitle) {
-        const titleLink = container.querySelector('.ytLockupMetadataViewModelTitle[aria-label]');
+        const titleLink = container.querySelector('.ytLockupMetadataViewModelTitle');
         if (titleLink) {
-          // aria-label costuma ser "Título do vídeo X minutos" — pega só o texto do span interno
           const titleSpan = titleLink.querySelector('span[role="text"]') || titleLink;
-          thumbnailVideoTitle = (titleSpan.textContent || '').trim();
+          thumbnailVideoTitle = (titleSpan.textContent || titleLink.getAttribute('aria-label') || '').trim();
         }
       }
       if (!thumbnailVideoTitle) {
-        // Fallback genérico: qualquer link com aria-label dentro do container
+        const videoTitleEl = container.querySelector('#video-title');
+        if (videoTitleEl) {
+          thumbnailVideoTitle = (videoTitleEl.getAttribute('title') || videoTitleEl.textContent || '').trim();
+        }
+      }
+      if (!thumbnailVideoTitle) {
         const anyLink = container.querySelector('a[aria-label]');
         if (anyLink) thumbnailVideoTitle = anyLink.getAttribute('aria-label').trim();
       }
+
+      // Criar botão "Copiar transcrição (timestamp)"
+      const copyTsBtn = document.createElement("button");
+      copyTsBtn.className = "ai-copy-ts-btn";
+      copyTsBtn.setAttribute("title", "Copiar transcrição (timestamp)");
+      copyTsBtn.innerHTML = `📋 Copiar transcrição(timestamp)`;
+
+      copyTsBtn.addEventListener("click", async (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+
+        if (copyTsBtn.disabled) return;
+
+        const origHtml = copyTsBtn.innerHTML;
+        copyTsBtn.disabled = true;
+        copyTsBtn.innerHTML = `⏳ Buscando...`;
+
+        try {
+          let resolvedTitle = thumbnailVideoTitle;
+          if (!resolvedTitle) {
+            const titleEl = container.querySelector('h3[title], .ytLockupMetadataViewModelTitle, #video-title, a[aria-label]');
+            if (titleEl) {
+              const spanText = titleEl.querySelector('span[role="text"]');
+              resolvedTitle = (spanText ? spanText.textContent : (titleEl.getAttribute('title') || titleEl.textContent || '')).trim();
+            }
+          }
+          if (!resolvedTitle) resolvedTitle = 'Vídeo do YouTube (' + videoId + ')';
+
+          const segments = await getVideoTranscriptionWithTimestamps(videoId);
+          if (!segments || segments.length === 0) {
+            showToast('❌ Nenhuma transcrição encontrada para este vídeo.');
+            copyTsBtn.innerHTML = `❌ Sem transcrição`;
+            setTimeout(() => {
+              copyTsBtn.disabled = false;
+              copyTsBtn.innerHTML = origHtml;
+            }, 2500);
+            return;
+          }
+
+          // Formatar transcrição com timestamps: 00:00 - Texto...
+          const formattedLines = segments.map(seg => {
+            const timeStr = formatTimestamp(seg.start);
+            return `${timeStr} - ${seg.text}`;
+          }).join('\n');
+
+          const transcriptBlock = `${resolvedTitle}\n${formattedLines}`;
+
+          // Salvar e acumular na memória (chrome.storage.local)
+          if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
+            chrome.storage.local.get(['accumulatedTranscripts'], (res) => {
+              const currentList = res.accumulatedTranscripts || [];
+              currentList.push({
+                id: videoId + '_' + Date.now(),
+                videoId: videoId,
+                title: resolvedTitle,
+                transcriptText: formattedLines,
+                timestamp: Date.now()
+              });
+
+              chrome.storage.local.set({ accumulatedTranscripts: currentList }, () => {
+                // Junta todas as transcrições acumuladas e envia para o clipboard (Ctrl + C)
+                const fullText = currentList.map(item => `${item.title}\n${item.transcriptText}`).join('\n\n' + '-'.repeat(40) + '\n\n');
+                if (navigator.clipboard) {
+                  navigator.clipboard.writeText(fullText).catch(console.error);
+                }
+                updateFabBadgeCount(currentList.length);
+                showToast(`📋 Transcrição acumulada na memória! (${currentList.length} no total)`);
+
+                copyTsBtn.innerHTML = `✅ Copiado!`;
+                setTimeout(() => {
+                  copyTsBtn.disabled = false;
+                  copyTsBtn.innerHTML = origHtml;
+                }, 2000);
+              });
+            });
+          } else {
+            if (navigator.clipboard) {
+              await navigator.clipboard.writeText(transcriptBlock);
+            }
+            showToast(`📋 Transcrição copiada!`);
+            copyTsBtn.innerHTML = `✅ Copiado!`;
+            setTimeout(() => {
+              copyTsBtn.disabled = false;
+              copyTsBtn.innerHTML = origHtml;
+            }, 2000);
+          }
+
+        } catch (err) {
+          console.error('[SmartCaptions] Erro ao copiar transcrição:', err);
+          showToast('❌ Erro ao obter transcrição: ' + err.message);
+          copyTsBtn.innerHTML = `❌ Erro`;
+          setTimeout(() => {
+            copyTsBtn.disabled = false;
+            copyTsBtn.innerHTML = origHtml;
+          }, 2500);
+        }
+      });
+
+      copyTsBtn.addEventListener("mousedown", (e) => e.stopPropagation());
+
+      // Adicionar select e botão ao container
+      buttonsContainer.appendChild(aiSelect);
+      buttonsContainer.appendChild(copyTsBtn);
+
+      // Adicionar o container como filho direto do contêiner do vídeo
+      container.appendChild(buttonsContainer);
+      container.classList.add("ai-summary-button-added");
 
       // Evento do select: ao escolher uma opcao, disparar a acao correspondente
       aiSelect.addEventListener("change", async (e) => {
@@ -965,40 +1067,7 @@ async function processWithPreset(videoId, presetKey, platform, videoTitle, click
     return;
   }
 
-  // Se for Gemini Live, obter transcrição e abrir no side panel aba Live
-  if (platform === 'live') {
-    try {
-      showToast('🎤 Obtendo transcrição para conversa...');
-      const transcription = await getVideoTranscription(videoId);
-      if (!transcription) {
-        showToast("❌ Não foi possível obter a transcrição.");
-        return;
-      }
-      const resolvedTitle = (videoTitle && videoTitle.trim()) ? videoTitle.trim() : getCurrentVideoTitle();
-      const fullPrompt = preset.prompt
-        .replace('[VIDEO_TITLE]', resolvedTitle)
-        .replace('[TRANSCRIPTION]', transcription);
 
-      // Salvar no chrome.storage com mode 'live'
-      if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
-        chrome.storage.local.set({ 'youtubeTranscription': {
-          text: fullPrompt,
-          timestamp: Date.now(),
-          videoId: videoId,
-          preset: presetKey,
-          mode: 'live'
-        }}, () => {
-          console.log('[Live] Contexto salvo para Gemini Live');
-        });
-      }
-
-      // Abrir Side Panel na aba Live
-      _openSidePanel('openLiveSidePanel', 'https://gemini.google.com/app');
-    } catch (error) {
-      showToast('❌ Erro: ' + error.message);
-    }
-    return;
-  }
 
   // Se for AI Studio Live, obter transcrição e abrir no side panel aba aistudio
   if (platform === 'aistudio') {
@@ -1837,6 +1906,65 @@ try {
       bottom: -30px;
       left: 6px;
       z-index: 9999;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .ai-copy-ts-btn {
+      background: rgba(15, 15, 15, 0.92);
+      backdrop-filter: blur(6px);
+      color: #e8e8e8;
+      border: 1px solid rgba(255,255,255,0.18);
+      border-radius: 6px;
+      font-size: 11.5px;
+      font-weight: 600;
+      padding: 4px 8px;
+      cursor: pointer;
+      box-shadow: 0 2px 8px rgba(0,0,0,0.45);
+      outline: none;
+      transition: border-color 0.18s, background 0.18s, color 0.18s;
+      white-space: nowrap;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      font-family: Roboto, Arial, sans-serif;
+    }
+
+    .ai-copy-ts-btn:hover {
+      border-color: rgba(255,255,255,0.35);
+      background-color: rgba(30, 30, 30, 0.97);
+      color: #ffffff;
+    }
+
+    .ai-copy-ts-btn:disabled {
+      opacity: 0.7;
+      cursor: wait;
+    }
+
+    #yt-sidepanel-fab {
+      position: fixed !important;
+    }
+
+    .yt-fab-badge {
+      position: absolute;
+      top: -4px;
+      right: -4px;
+      background: linear-gradient(135deg, #10b981, #059669);
+      color: #ffffff;
+      border-radius: 10px;
+      min-width: 18px;
+      height: 18px;
+      padding: 0 4px;
+      font-size: 10px;
+      font-weight: 700;
+      border: 1.5px solid #0f172a;
+      box-shadow: 0 2px 5px rgba(0, 0, 0, 0.4);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      line-height: 1;
+      pointer-events: none;
     }
 
     .ai-summary-select {
@@ -3198,13 +3326,43 @@ function createSidePanelFAB() {
     <svg width="26" height="26" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
       <path d="M12 2L14.09 8.26L20 9.27L15.55 13.97L16.91 20L12 16.9L7.09 20L8.45 13.97L4 9.27L9.91 8.26L12 2Z" fill="white" stroke="white" stroke-width="0.5" stroke-linejoin="round"/>
     </svg>
+    <span id="yt-fab-badge" class="yt-fab-badge">0</span>
   `;
 
-  fab.addEventListener('click', () => {
-    _openSidePanel('openGeminiSidePanel', 'https://gemini.google.com/app');
+  fab.addEventListener('click', (e) => {
+    _openSidePanel('openTranscriptsSidePanel', 'https://gemini.google.com/app');
   });
 
   document.body.appendChild(fab);
+  updateFabBadge();
+}
+
+function updateFabBadge() {
+  if (typeof chrome === 'undefined' || !chrome.storage || !chrome.storage.local) return;
+  chrome.storage.local.get(['accumulatedTranscripts'], (res) => {
+    const list = res.accumulatedTranscripts || [];
+    updateFabBadgeCount(list.length);
+  });
+}
+
+function updateFabBadgeCount(count) {
+  const badge = document.getElementById('yt-fab-badge');
+  if (!badge) return;
+  if (count > 0) {
+    badge.textContent = count > 99 ? '99+' : count;
+    badge.style.display = 'flex';
+  } else {
+    badge.style.display = 'none';
+  }
+}
+
+if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.onChanged) {
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area === 'local' && changes.accumulatedTranscripts) {
+      const list = changes.accumulatedTranscripts.newValue || [];
+      updateFabBadgeCount(list.length);
+    }
+  });
 }
 
 /**
@@ -4432,11 +4590,11 @@ class SmartSubtitleSystem {
     `;
     btn.onclick = () => this.toggle();
 
-    // --- Botão 2: Copiar Transcrição Pura ---
+    // --- Botão 2: Copiar Transcrição com Timestamps ---
     const copyBtn = document.createElement('button');
     copyBtn.id = 'copy-transcript-btn';
     copyBtn.className = 'ytp-button';
-    copyBtn.setAttribute('title', 'Copiar Transcrição (texto puro)');
+    copyBtn.setAttribute('title', 'Copiar Transcrição (com timestamps)');
     copyBtn.setAttribute('aria-label', 'Copiar Transcrição');
     copyBtn.innerHTML = `
       <svg height="100%" version="1.1" viewBox="0 0 36 36" width="100%" fill="none" xmlns="http://www.w3.org/2000/svg">
@@ -4698,7 +4856,7 @@ ${formattedTranscription}
     }
   }
 
-  // Copiar apenas a transcrição pura (sem prompt) para o clipboard
+  // Copiar a transcrição com timestamps para o clipboard
   async copyTranscriptOnly() {
     const videoId = this.currentVideoId;
     if (!videoId) {
@@ -4722,10 +4880,15 @@ ${formattedTranscription}
         return;
       }
 
-      // Montar texto puro (sem prompt, sem índices)
-      const plainText = segments.map(seg => seg.text).join(' ');
+      // Formatar transcrição com timestamps no formato [MM:SS] texto
+      const textWithTs = segments.map(seg => {
+        const totalSec = Math.floor(seg.start);
+        const min = Math.floor(totalSec / 60).toString().padStart(2, '0');
+        const sec = (totalSec % 60).toString().padStart(2, '0');
+        return `[${min}:${sec}] ${seg.text}`;
+      }).join('\n');
 
-      await this.copyToClipboard(plainText);
+      await this.copyToClipboard(textWithTs);
 
       // Feedback visual: sucesso
       if (copyBtn) {

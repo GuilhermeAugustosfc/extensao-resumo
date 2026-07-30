@@ -25,7 +25,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     request.action === 'openDeepSeekSidePanel' ||
     request.action === 'openClaudeSidePanel'   ||
     request.action === 'openMetaAISidePanel'   ||
-    request.action === 'openLiveSidePanel'     ||
+    request.action === 'openTranscriptsSidePanel' ||
     request.action === 'openAIStudioSidePanel'
   ) {
     if (!tabId) {
@@ -34,12 +34,12 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     }
 
     var targetTab = 'gemini';
-    if (request.action === 'openChatGPTSidePanel')  targetTab = 'chatgpt';
-    if (request.action === 'openDeepSeekSidePanel') targetTab = 'deepseek';
-    if (request.action === 'openClaudeSidePanel')   targetTab = 'claude';
-    if (request.action === 'openMetaAISidePanel')   targetTab = 'metaai';
-    if (request.action === 'openLiveSidePanel')     targetTab = 'live';
-    if (request.action === 'openAIStudioSidePanel') targetTab = 'aistudio';
+    if (request.action === 'openChatGPTSidePanel')   targetTab = 'chatgpt';
+    if (request.action === 'openDeepSeekSidePanel')  targetTab = 'deepseek';
+    if (request.action === 'openClaudeSidePanel')    targetTab = 'claude';
+    if (request.action === 'openMetaAISidePanel')    targetTab = 'metaai';
+    if (request.action === 'openTranscriptsSidePanel') targetTab = 'transcripts';
+    if (request.action === 'openAIStudioSidePanel')  targetTab = 'aistudio';
 
     // Abrir side panel IMEDIATAMENTE (sem await antes — preserva gesto do usuário)
     chrome.sidePanel.open({ tabId })
