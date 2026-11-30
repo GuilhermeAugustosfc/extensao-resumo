@@ -8,6 +8,14 @@
 
     const RE_XML_TRANSCRIPT = /<text start="([^"]*)" dur="([^"]*)">([^<]*)<\/text>/g;
 
+    // Respostas de /api/timedtext que o player (com pot) realmente baixa.
+    // A extensão não deve chamar essa URL sozinha: sem o token o YouTube responde 429.
+    const captionCache = new Map();
+    let captionVersion = 0;
+    let captionWaiters = [];
+
+    installCaptionCapture();
+
     // ==================== UTILIDADES ====================
 
     function parseXmlTranscript(xmlBody, langCode) {
@@ -376,12 +384,8 @@
             const segs = initialSegments
                 .map(seg => seg?.transcriptSegmentRenderer)
                 .filter(Boolean)
-                .map(seg => ({
-                    text: seg?.snippet?.runs?.map(r => r.text).join('') || '',
-                    offset: parseInt(seg?.startMs || '0') / 1000,
-                    duration: (parseInt(seg?.endMs || '0') - parseInt(seg?.startMs || '0')) / 1000,
-                    lang: targetLang || 'unknown'
-                }));
+                .map(seg => segmentFromRenderer(seg, targetLang))
+                .filter(seg => seg.text);
             if (segs.length > 0) return segs;
         }
 
@@ -394,12 +398,456 @@
         }
         findAllSegs(json);
 
-        return allSegs.map(seg => ({
-            text: seg?.snippet?.runs?.map(r => r.text).join('') || '',
-            offset: parseInt(seg?.startMs || '0') / 1000,
-            duration: (parseInt(seg?.endMs || '0') - parseInt(seg?.startMs || '0')) / 1000,
+        return allSegs.map(seg => segmentFromRenderer(seg, targetLang)).filter(seg => seg.text);
+    }
+
+    function segmentFromRenderer(seg, targetLang) {
+        const start = parseInt(seg?.startMs || '0', 10);
+        const end = parseInt(seg?.endMs || '0', 10);
+        const text = decodeHtmlEntities(
+            seg?.snippet?.runs?.map(r => r.text).join('') || seg?.snippet?.simpleText || ''
+        ).trim();
+        return {
+            text,
+            offset: (Number.isFinite(start) ? start : 0) / 1000,
+            duration: end > start ? (end - start) / 1000 : 0,
             lang: targetLang || 'unknown'
-        }));
+        };
+    }
+
+    function langMatches(code, target) {
+        if (!code || !target) return false;
+        const a = String(code).toLowerCase();
+        const b = String(target).toLowerCase();
+        return a === b || a.startsWith(b + '-') || b.startsWith(a + '-');
+    }
+
+    function isAutomatedQueryBlock(text) {
+        if (!text) return false;
+        const sample = String(text).slice(0, 1200).toLowerCase();
+        return sample.includes('automated queries')
+            || sample.includes("we're sorry")
+            || sample.includes('we’re sorry')
+            || (sample.includes('<html') && sample.includes('sorry'));
+    }
+
+    function parseJson3Transcript(body, langCode) {
+        const data = typeof body === 'string' ? JSON.parse(body) : body;
+        const segments = [];
+        for (const event of data?.events || []) {
+            const text = (event?.segs || [])
+                .map(seg => seg?.utf8 || '')
+                .join('')
+                .replace(/\n/g, ' ')
+                .trim();
+            if (!text) continue;
+            segments.push({
+                text,
+                offset: (event.tStartMs || 0) / 1000,
+                duration: (event.dDurationMs || 0) / 1000,
+                lang: langCode || 'unknown'
+            });
+        }
+        return segments;
+    }
+
+    function parseSrv3Transcript(xmlBody, langCode) {
+        const results = [];
+        const re = /<p\b([^>]*)>([\s\S]*?)<\/p>/g;
+        let match;
+        while ((match = re.exec(xmlBody))) {
+            const t = match[1].match(/\bt="(\d+)"/);
+            const d = match[1].match(/\bd="(\d+)"/);
+            if (!t) continue;
+            const text = decodeHtmlEntities(match[2].replace(/<[^>]+>/g, '')).replace(/\s+/g, ' ').trim();
+            if (!text) continue;
+            results.push({
+                text,
+                offset: parseInt(t[1], 10) / 1000,
+                duration: d ? parseInt(d[1], 10) / 1000 : 0,
+                lang: langCode || 'unknown'
+            });
+        }
+        return results;
+    }
+
+    function parseCaptionBody(body, langCode) {
+        const trimmed = String(body || '').trim();
+        if (!trimmed || isAutomatedQueryBlock(trimmed)) return [];
+        if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+            try {
+                return parseJson3Transcript(trimmed, langCode);
+            } catch (e) {
+                return [];
+            }
+        }
+        if (trimmed.includes('<text')) {
+            return parseXmlTranscript(trimmed, langCode)
+                .map(seg => ({ ...seg, text: decodeHtmlEntities(seg.text).trim() }))
+                .filter(seg => seg.text);
+        }
+        if (trimmed.includes('<p')) {
+            return parseSrv3Transcript(trimmed, langCode);
+        }
+        return [];
+    }
+
+    function installCaptionCapture() {
+        if (window.__ytCaptionCaptureInstalled) return;
+        window.__ytCaptionCaptureInstalled = true;
+
+        const originalFetch = window.fetch;
+        if (typeof originalFetch === 'function') {
+            window.fetch = function(input, init) {
+                const responsePromise = originalFetch.apply(this, arguments);
+                const url = captionRequestUrl(input);
+                if (!url || !url.includes('timedtext')) return responsePromise;
+                const extra = requestBodyText(init) || requestBodyText(input);
+                return responsePromise.then(response => {
+                    try {
+                        response.clone().text().then(text => {
+                            rememberCaption(url, text, extra);
+                        }).catch(() => {});
+                    } catch (e) { /* não atrapalha o fetch original do player */ }
+                    return response;
+                });
+            };
+        }
+
+        const originalOpen = XMLHttpRequest.prototype.open;
+        const originalSend = XMLHttpRequest.prototype.send;
+        XMLHttpRequest.prototype.open = function(method, url) {
+            this.__ytCaptionUrl = url;
+            return originalOpen.apply(this, arguments);
+        };
+        XMLHttpRequest.prototype.send = function(body) {
+            const extra = requestBodyText(body);
+            this.addEventListener('load', function() {
+                const url = this.__ytCaptionUrl;
+                if (!url || !String(url).includes('timedtext')) return;
+                let text = '';
+                try {
+                    if (!this.responseType || this.responseType === 'text') text = this.responseText;
+                    else if (this.responseType === 'json') text = JSON.stringify(this.response);
+                } catch (e) { /* responseType incompatível */ }
+                rememberCaption(url, text, extra);
+            });
+            return originalSend.apply(this, arguments);
+        };
+    }
+
+    function captionRequestUrl(input) {
+        if (!input) return '';
+        if (typeof input === 'string') return input;
+        if (typeof input.url === 'string') return input.url;
+        return '';
+    }
+
+    function requestBodyText(body) {
+        if (!body) return '';
+        if (typeof body === 'string') return body;
+        if (typeof URLSearchParams !== 'undefined' && body instanceof URLSearchParams) return body.toString();
+        return '';
+    }
+
+    function rememberCaption(url, text, extra) {
+        if (!text || isAutomatedQueryBlock(text) || text.length < 20) return;
+        let videoId = '';
+        let lang = '';
+        try {
+            const parsed = new URL(url, location.href);
+            videoId = parsed.searchParams.get('v') || '';
+            lang = parsed.searchParams.get('tlang') || parsed.searchParams.get('lang') || '';
+        } catch (e) { /* URL relativa inválida */ }
+        if (!videoId && extra) {
+            const fromBody = String(extra).match(/(?:^|[?&])v=([a-zA-Z0-9_-]{11})/);
+            if (fromBody) videoId = fromBody[1];
+        }
+        if (!videoId) {
+            try { videoId = new URL(location.href).searchParams.get('v') || ''; } catch (e) { videoId = ''; }
+        }
+        if (!videoId) return;
+        if (!parseCaptionBody(text, lang).length && !text.includes('<text') && !text.includes('"events"') && !text.includes('<p')) {
+            return;
+        }
+
+        let slot = captionCache.get(videoId);
+        if (!slot) {
+            slot = { byLang: new Map(), latest: null };
+            captionCache.set(videoId, slot);
+        }
+        const entry = { body: text, lang, version: ++captionVersion };
+        slot.latest = entry;
+        if (lang) slot.byLang.set(lang.toLowerCase(), entry);
+
+        const pending = captionWaiters;
+        captionWaiters = [];
+        for (const waiter of pending) {
+            if (waiter(videoId, entry) !== true) captionWaiters.push(waiter);
+        }
+        console.log(`[YT-Transcript] legenda do player capturada (${videoId}, ${lang || 'sem lang'}, ${text.length} chars)`);
+    }
+
+    function cachedCaption(videoId, targetLang) {
+        const slot = captionCache.get(videoId);
+        if (!slot) return null;
+        if (!targetLang) return slot.latest;
+        const exact = slot.byLang.get(String(targetLang).toLowerCase());
+        if (exact) return exact;
+        for (const [lang, entry] of slot.byLang) {
+            if (langMatches(lang, targetLang)) return entry;
+        }
+        return null;
+    }
+
+    function waitForCaption(videoId, targetLang, timeoutMs) {
+        const existing = cachedCaption(videoId, targetLang);
+        const startVersion = existing?.version || 0;
+        return new Promise((resolve, reject) => {
+            const timer = setTimeout(() => {
+                const current = cachedCaption(videoId, targetLang) || captionCache.get(videoId)?.latest;
+                if (current?.body && current.version !== startVersion) resolve(current);
+                else if (current?.body && !targetLang) resolve(current);
+                else if (captionCache.get(videoId)?.latest?.body) resolve(captionCache.get(videoId).latest);
+                else reject(new Error('o player não baixou a legenda'));
+            }, timeoutMs);
+            captionWaiters.push((vid, entry) => {
+                if (vid !== videoId || entry.version <= startVersion) return false;
+                if (targetLang && entry.lang && !langMatches(entry.lang, targetLang)) return false;
+                clearTimeout(timer);
+                resolve(entry);
+                return true;
+            });
+        });
+    }
+
+    function sleep(ms) {
+        return new Promise(resolve => setTimeout(resolve, ms));
+    }
+
+    function choosePlayerTrack(tracks, targetLang) {
+        const codeOf = (track) => track?.languageCode || track?.language || '';
+        let pool = tracks;
+        if (targetLang) {
+            const matches = tracks.filter(track => langMatches(codeOf(track), targetLang));
+            if (!matches.length) return null;
+            pool = matches;
+        }
+        return pool.find(track => track.kind !== 'asr') || pool[0] || null;
+    }
+
+    async function readPlayerTracks(player) {
+        if (typeof player.loadModule === 'function') {
+            try { player.loadModule('captions'); } catch (e) { /* módulo opcional */ }
+            try { player.loadModule('cc'); } catch (e) { /* módulo opcional */ }
+        }
+        for (let attempt = 0; attempt < 12; attempt++) {
+            try {
+                const tracks = player.getOption('captions', 'tracklist') || [];
+                if (tracks.length) return tracks;
+            } catch (e) { /* player ainda sem o módulo de legendas */ }
+            await sleep(250);
+        }
+        return [];
+    }
+
+    /**
+     * Pede a faixa ao player da página. O player faz o POST/GET em /api/timedtext
+     * com o pot da sessão; a gente só lê a resposta. Sem esse token o YouTube
+     * devolve a página "automated queries".
+     */
+    async function fetchViaPlayerCaptions(videoId, targetLang) {
+        console.log('[YT-Transcript] === Player: legenda com pot da sessão ===');
+        const cached = cachedCaption(videoId, targetLang);
+        if (cached?.body) {
+            const segments = parseCaptionBody(cached.body, cached.lang || targetLang);
+            if (segments.length) {
+                console.log(`[YT-Transcript] cache do player: ${segments.length} segs`);
+                return { error: null, segments, lang: cached.lang || targetLang || 'unknown' };
+            }
+        }
+
+        const player = document.getElementById('movie_player');
+        if (!player || typeof player.setOption !== 'function') {
+            throw new Error('player do vídeo não está pronto');
+        }
+        const playingId = player.getVideoData?.().video_id;
+        if (playingId && playingId !== videoId) {
+            throw new Error('o player está em outro vídeo');
+        }
+
+        let tracks = await readPlayerTracks(player);
+        if (!tracks.length) {
+            const ccButton = document.querySelector('.ytp-subtitles-button');
+            if (ccButton && ccButton.getAttribute('aria-pressed') !== 'true') {
+                ccButton.click();
+                await sleep(400);
+                tracks = await readPlayerTracks(player);
+            }
+        }
+        if (!tracks.length) throw new Error('player sem faixas de legenda');
+
+        const track = choosePlayerTrack(tracks, targetLang);
+        if (!track) throw new Error(`sem faixa ${targetLang || ''}`.trim());
+
+        let previous = {};
+        try { previous = player.getOption('captions', 'track') || {}; } catch (e) { previous = {}; }
+
+        const pending = waitForCaption(videoId, track.languageCode || targetLang, 12000);
+        player.setOption('captions', 'track', track);
+        let entry;
+        try {
+            entry = await pending;
+        } finally {
+            try {
+                const same = previous && previous.languageCode && previous.languageCode === track.languageCode;
+                if (!same) player.setOption('captions', 'track', previous?.languageCode ? previous : {});
+            } catch (e) { /* não impede o uso do texto já capturado */ }
+        }
+
+        const lang = entry.lang || track.languageCode || targetLang || 'unknown';
+        const segments = parseCaptionBody(entry.body, lang);
+        if (!segments.length) throw new Error('resposta de legenda sem segmentos');
+        return { error: null, segments, lang };
+    }
+
+    function buildInnertubeContext() {
+        const context = {
+            client: {
+                clientName: 'WEB',
+                clientVersion: getClientVersion(),
+                hl: document.documentElement.lang || 'pt',
+                gl: 'BR',
+                userAgent: navigator.userAgent,
+                platform: 'DESKTOP',
+                clientFormFactor: 'UNKNOWN_FORM_FACTOR',
+            }
+        };
+        const visitorData = getVisitorData();
+        if (visitorData) context.client.visitorData = visitorData;
+        const sessionId = getDelegatedSessionId();
+        if (sessionId) context.user = { delegatedSessionId: sessionId };
+        return context;
+    }
+
+    async function buildInnertubeHeaders() {
+        const headers = {
+            'Content-Type': 'application/json',
+            'X-Youtube-Client-Name': '1',
+            'X-Youtube-Client-Version': getClientVersion(),
+        };
+        const sapisidHash = await generateSapisidHash();
+        if (sapisidHash) headers.Authorization = `SAPISIDHASH ${sapisidHash}`;
+        const visitorData = getVisitorData();
+        if (visitorData) headers['X-Goog-Visitor-Id'] = visitorData;
+        return headers;
+    }
+
+    function extractTranscriptParams(root, targetLang) {
+        const found = [];
+        function walk(obj, inheritedLang) {
+            if (!obj || typeof obj !== 'object') return;
+            const lang = obj.languageCode || inheritedLang || null;
+            if (obj.getTranscriptEndpoint?.params) {
+                found.push({ params: obj.getTranscriptEndpoint.params, languageCode: lang });
+            }
+            const values = Array.isArray(obj) ? obj : Object.values(obj);
+            for (const value of values) walk(value, lang);
+        }
+
+        const panels = root?.engagementPanels;
+        if (Array.isArray(panels)) {
+            const panel = panels.find(item =>
+                item?.engagementPanelSectionListRenderer?.panelIdentifier === 'engagement-panel-searchable-transcript'
+            );
+            if (panel) walk(panel, null);
+        }
+        if (!found.length) walk(root, null);
+        if (!found.length) return null;
+        if (targetLang) {
+            const match = found.find(item => langMatches(item.languageCode, targetLang));
+            if (match) return match.params;
+        }
+        return found[0].params;
+    }
+
+    function findSegmentListContinuation(json) {
+        const lists = [];
+        function walk(obj) {
+            if (!obj || typeof obj !== 'object') return;
+            if (obj.transcriptSegmentListRenderer) lists.push(obj.transcriptSegmentListRenderer);
+            for (const value of Object.values(obj)) walk(value);
+        }
+        walk(json);
+        for (const list of lists) {
+            for (const item of list.continuations || []) {
+                const token = item?.nextContinuationData?.continuation || item?.continuationCommand?.token;
+                if (token) return token;
+            }
+        }
+        return null;
+    }
+
+    async function downloadTranscriptByParams(params, targetLang) {
+        const apiKey = getInnertubeApiKey();
+        if (!apiKey) throw new Error('sem INNERTUBE_API_KEY');
+        const url = `https://www.youtube.com/youtubei/v1/get_transcript?key=${apiKey}&prettyPrint=false`;
+        const headers = await buildInnertubeHeaders();
+        const context = buildInnertubeContext();
+        const all = [];
+        const seen = new Set();
+        let payload = { context, params };
+
+        for (let page = 0; page < 20; page++) {
+            const response = await fetch(url, {
+                method: 'POST',
+                headers,
+                credentials: 'include',
+                body: JSON.stringify(payload)
+            });
+            const raw = await response.text();
+            if (!response.ok) {
+                throw new Error(`get_transcript HTTP ${response.status}: ${raw.slice(0, 140)}`);
+            }
+            if (isAutomatedQueryBlock(raw)) {
+                throw new Error('YouTube bloqueou get_transcript');
+            }
+            const json = JSON.parse(raw);
+            const segs = extractSegmentsFromTranscriptJson(json, targetLang)
+                .map(seg => ({ ...seg, lang: targetLang || seg.lang }));
+            all.push(...segs);
+            const token = findSegmentListContinuation(json);
+            if (!token || seen.has(token)) break;
+            seen.add(token);
+            payload = { context, continuation: token };
+        }
+        return all.filter(seg => seg.text);
+    }
+
+    async function fetchViaEngagementTranscript(videoId, targetLang) {
+        console.log('[YT-Transcript] === Painel get_transcript ===');
+        let params = null;
+        const pageVideoId = new URL(window.location.href).searchParams.get('v');
+        if (pageVideoId === videoId && window.ytInitialData) {
+            params = extractTranscriptParams(window.ytInitialData, targetLang);
+        }
+        if (!params) {
+            const apiKey = getInnertubeApiKey();
+            if (!apiKey) throw new Error('sem INNERTUBE_API_KEY');
+            const nextResponse = await fetch(`https://www.youtube.com/youtubei/v1/next?key=${apiKey}&prettyPrint=false`, {
+                method: 'POST',
+                headers: await buildInnertubeHeaders(),
+                credentials: 'include',
+                body: JSON.stringify({ context: buildInnertubeContext(), videoId })
+            });
+            if (!nextResponse.ok) throw new Error(`next HTTP ${nextResponse.status}`);
+            params = extractTranscriptParams(await nextResponse.json(), targetLang);
+        }
+        if (!params) throw new Error('painel de transcrição sem params');
+
+        const segments = await downloadTranscriptByParams(params, targetLang);
+        if (!segments.length) throw new Error('get_transcript sem segmentos');
+        return { error: null, segments, lang: targetLang || segments[0].lang || 'unknown' };
     }
 
     // ==================== ESTRATÉGIA 3: Fetch HTML + extrair dados completos ====================
@@ -561,9 +1009,8 @@
         console.log(`[YT-Transcript] ========================================`);
 
         const strategies = [
-            { name: 'Innertube contexto completo', fn: () => fetchViaInnertubeFullContext(videoId, targetLang) },
-            { name: 'HTML full extract', fn: () => fetchViaHtmlFullExtract(videoId, targetLang) },
-            { name: 'Variável global', fn: () => fetchViaGlobalVar(videoId, targetLang) },
+            { name: 'Player (pot da sessão)', fn: () => fetchViaPlayerCaptions(videoId, targetLang) },
+            { name: 'Painel get_transcript', fn: () => fetchViaEngagementTranscript(videoId, targetLang) },
         ];
 
         for (const strategy of strategies) {

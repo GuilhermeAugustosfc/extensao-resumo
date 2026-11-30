@@ -70,12 +70,12 @@
                 console.log(`[YoutubeTranscript-ContentScript] Idioma: ${targetLang || 'não especificado'}`);
                 console.log(`[YoutubeTranscript-ContentScript] RequestId: ${requestId}`);
                 
-                // Timeout após 30 segundos (aumentado para dar tempo do fetch)
+                // Vídeos longos: o player baixa a faixa inteira antes de devolver o texto.
                 const timeout = setTimeout(() => {
-                    console.error(`[YoutubeTranscript-ContentScript] TIMEOUT! Requisição ${requestId} expirou após 30s`);
+                    console.error(`[YoutubeTranscript-ContentScript] TIMEOUT! Requisição ${requestId} expirou após 60s`);
                     pendingRequests.delete(requestId);
                     reject(new YoutubeTranscriptNotAvailableError(videoId));
-                }, 30000);
+                }, 60000);
                 
                 // Armazena a promise
                 pendingRequests.set(requestId, {
@@ -88,7 +88,7 @@
                         
                         if (result.error) {
                             console.error(`[YoutubeTranscript-ContentScript] ERRO do page-world: ${result.error}`);
-                            reject(new YoutubeTranscriptNotAvailableError(videoId));
+                            reject(new YoutubeTranscriptError(result.error));
                         } else if (result.segments && result.segments.length > 0) {
                             console.log(`[YoutubeTranscript-ContentScript] SUCESSO: ${result.segments.length} segmentos recebidos`);
                             resolve(result.segments);

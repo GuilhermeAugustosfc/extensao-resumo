@@ -850,7 +850,7 @@ function getCurrentVideoTitle() {
   const titleEl = document.querySelector('#title yt-formatted-string');
   if (titleEl) {
     const t = titleEl.getAttribute('title') || titleEl.textContent;
-    if (t && t.trim()) return t.trim();
+    if (t && t.trim() && t.trim() != "Comentários") return t.trim();
   }
   // Fallback: h1 dentro de ytd-watch-metadata
   const h1 = document.querySelector('ytd-watch-metadata h1 yt-formatted-string');
