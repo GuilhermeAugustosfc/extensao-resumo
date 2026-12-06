@@ -636,12 +636,14 @@
         return pool.find(track => track.kind !== 'asr') || pool[0] || null;
     }
 
-    async function readPlayerTracks(player) {
+    async function readPlayerTracks(player, videoId, targetLang) {
         if (typeof player.loadModule === 'function') {
             try { player.loadModule('captions'); } catch (e) { /* módulo opcional */ }
             try { player.loadModule('cc'); } catch (e) { /* módulo opcional */ }
         }
         for (let attempt = 0; attempt < 12; attempt++) {
+            // A legenda pode chegar pelo player antes da lista de faixas aparecer.
+            if (cachedCaption(videoId, targetLang)?.body) return [];
             try {
                 const tracks = player.getOption('captions', 'tracklist') || [];
                 if (tracks.length) return tracks;
@@ -651,6 +653,14 @@
         return [];
     }
 
+    function segmentsFromCache(videoId, targetLang) {
+        const cached = cachedCaption(videoId, targetLang);
+        if (!cached?.body) return null;
+        const segments = parseCaptionBody(cached.body, cached.lang || targetLang);
+        if (!segments.length) return null;
+        return { error: null, segments, lang: cached.lang || targetLang || 'unknown' };
+    }
+
     /**
      * Pede a faixa ao player da página. O player faz o POST/GET em /api/timedtext
      * com o pot da sessão; a gente só lê a resposta. Sem esse token o YouTube
@@ -658,13 +668,10 @@
      */
     async function fetchViaPlayerCaptions(videoId, targetLang) {
         console.log('[YT-Transcript] === Player: legenda com pot da sessão ===');
-        const cached = cachedCaption(videoId, targetLang);
-        if (cached?.body) {
-            const segments = parseCaptionBody(cached.body, cached.lang || targetLang);
-            if (segments.length) {
-                console.log(`[YT-Transcript] cache do player: ${segments.length} segs`);
-                return { error: null, segments, lang: cached.lang || targetLang || 'unknown' };
-            }
+        const hit = segmentsFromCache(videoId, targetLang);
+        if (hit) {
+            console.log(`[YT-Transcript] cache do player: ${hit.segments.length} segs`);
+            return hit;
         }
 
         const player = document.getElementById('movie_player');
@@ -676,13 +683,27 @@
             throw new Error('o player está em outro vídeo');
         }
 
-        let tracks = await readPlayerTracks(player);
+        let tracks = await readPlayerTracks(player, videoId, targetLang);
+        let early = segmentsFromCache(videoId, targetLang);
+        if (early) return early;
         if (!tracks.length) {
             const ccButton = document.querySelector('.ytp-subtitles-button');
             if (ccButton && ccButton.getAttribute('aria-pressed') !== 'true') {
+                // Ligar o CC faz o player baixar a legenda sozinho; só esperamos a captura.
+                const pendingCc = waitForCaption(videoId, targetLang, 8000).catch(() => null);
                 ccButton.click();
-                await sleep(400);
-                tracks = await readPlayerTracks(player);
+                tracks = await readPlayerTracks(player, videoId, targetLang);
+                early = segmentsFromCache(videoId, targetLang);
+                if (!early && !tracks.length) {
+                    const entry = await pendingCc;
+                    if (entry?.body) {
+                        const lang = entry.lang || targetLang || 'unknown';
+                        const segments = parseCaptionBody(entry.body, lang);
+                        if (segments.length) early = { error: null, segments, lang };
+                    }
+                }
+                if (ccButton.getAttribute('aria-pressed') === 'true') ccButton.click();
+                if (early) return early;
             }
         }
         if (!tracks.length) throw new Error('player sem faixas de legenda');
