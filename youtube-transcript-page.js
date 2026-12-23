@@ -7,14 +7,41 @@
     'use strict';
 
     const RE_XML_TRANSCRIPT = /<text start="([^"]*)" dur="([^"]*)">([^<]*)<\/text>/g;
+    const SUBFRAME_PREFIX = '__yt_transcript_frame:';
+    const isTopFrame = window === window.top;
+
+    function parseSubframeConfig() {
+        if (isTopFrame) return null;
+        const rawName = String(window.name || '');
+        if (!rawName.startsWith(SUBFRAME_PREFIX)) return null;
+        const payload = rawName.slice(SUBFRAME_PREFIX.length);
+        const parts = payload.split(':');
+        if (parts.length < 2) return null;
+        const [token, videoId, ...rest] = parts;
+        if (!token || !videoId) return null;
+        return {
+            token,
+            videoId,
+            targetLang: rest.join(':') || ''
+        };
+    }
+
+    const subframeConfig = parseSubframeConfig();
+    if (!isTopFrame && !subframeConfig) return;
 
     // Respostas de /api/timedtext que o player (com pot) realmente baixa.
     // A extensão não deve chamar essa URL sozinha: sem o token o YouTube responde 429.
     const captionCache = new Map();
+    const inFlightTranscripts = new Map();
     let captionVersion = 0;
     let captionWaiters = [];
 
     installCaptionCapture();
+
+    if (subframeConfig) {
+        driveSubframePlayer(subframeConfig);
+        return;
+    }
 
     // ==================== UTILIDADES ====================
 
@@ -62,44 +89,30 @@
         return null;
     }
 
-    function getClientVersion() {
-        if (window.ytcfg?.data_?.INNERTUBE_CLIENT_VERSION) {
-            return window.ytcfg.data_.INNERTUBE_CLIENT_VERSION;
+    function getYtcfgValue(key) {
+        if (window.ytcfg?.data_ && key in window.ytcfg.data_) {
+            return window.ytcfg.data_[key];
         }
         if (typeof window.ytcfg?.get === 'function') {
-            const v = window.ytcfg.get('INNERTUBE_CLIENT_VERSION');
-            if (v) return v;
+            return window.ytcfg.get(key);
         }
-        return '2.20260206.01.00';
+        return undefined;
+    }
+
+    function getClientVersion() {
+        return getYtcfgValue('INNERTUBE_CLIENT_VERSION') || '2.20260206.01.00';
     }
 
     function getInnertubeApiKey() {
-        if (window.ytcfg?.data_?.INNERTUBE_API_KEY) {
-            return window.ytcfg.data_.INNERTUBE_API_KEY;
-        }
-        if (typeof window.ytcfg?.get === 'function') {
-            const k = window.ytcfg.get('INNERTUBE_API_KEY');
-            if (k) return k;
-        }
-        return '';
+        return getYtcfgValue('INNERTUBE_API_KEY') || '';
     }
 
     function getVisitorData() {
-        if (window.ytcfg?.data_?.VISITOR_DATA) {
-            return window.ytcfg.data_.VISITOR_DATA;
-        }
-        if (typeof window.ytcfg?.get === 'function') {
-            const v = window.ytcfg.get('VISITOR_DATA');
-            if (v) return v;
-        }
-        return undefined;
+        return getYtcfgValue('VISITOR_DATA');
     }
 
     function getDelegatedSessionId() {
-        if (window.ytcfg?.data_?.DELEGATED_SESSION_ID) {
-            return window.ytcfg.data_.DELEGATED_SESSION_ID;
-        }
-        return undefined;
+        return getYtcfgValue('DELEGATED_SESSION_ID');
     }
 
     function splitTextIntoChunks(text, maxChunkSize = 7500, overlap = 500) {
@@ -353,12 +366,16 @@
     async function generateSapisidHash() {
         try {
             const cookies = document.cookie.split(';').map(c => c.trim());
-            const sapisid = cookies.find(c => c.startsWith('SAPISID=') || c.startsWith('__Secure-3PAPISID='));
+            const sapisid = cookies.find(c =>
+                c.startsWith('SAPISID=')
+                || c.startsWith('__Secure-3PAPISID=')
+                || c.startsWith('__Secure-1PAPISID=')
+            );
             if (!sapisid) return null;
 
             const value = sapisid.split('=')[1];
             const timestamp = Math.floor(Date.now() / 1000);
-            const origin = 'https://www.youtube.com';
+            const origin = window.location.origin;
             const input = `${timestamp} ${value} ${origin}`;
 
             const encoder = new TextEncoder();
@@ -550,25 +567,10 @@
         return '';
     }
 
-    function rememberCaption(url, text, extra) {
-        if (!text || isAutomatedQueryBlock(text) || text.length < 20) return;
-        let videoId = '';
-        let lang = '';
-        try {
-            const parsed = new URL(url, location.href);
-            videoId = parsed.searchParams.get('v') || '';
-            lang = parsed.searchParams.get('tlang') || parsed.searchParams.get('lang') || '';
-        } catch (e) { /* URL relativa inválida */ }
-        if (!videoId && extra) {
-            const fromBody = String(extra).match(/(?:^|[?&])v=([a-zA-Z0-9_-]{11})/);
-            if (fromBody) videoId = fromBody[1];
-        }
-        if (!videoId) {
-            try { videoId = new URL(location.href).searchParams.get('v') || ''; } catch (e) { videoId = ''; }
-        }
-        if (!videoId) return;
+    function storeCaption(videoId, lang, text, logLabel) {
+        if (!videoId || !text || isAutomatedQueryBlock(text) || text.length < 20) return null;
         if (!parseCaptionBody(text, lang).length && !text.includes('<text') && !text.includes('"events"') && !text.includes('<p')) {
-            return;
+            return null;
         }
 
         let slot = captionCache.get(videoId);
@@ -585,7 +587,45 @@
         for (const waiter of pending) {
             if (waiter(videoId, entry) !== true) captionWaiters.push(waiter);
         }
-        console.log(`[YT-Transcript] legenda do player capturada (${videoId}, ${lang || 'sem lang'}, ${text.length} chars)`);
+        const suffix = logLabel ? ` [${logLabel}]` : '';
+        console.log(`[YT-Transcript] legenda do player capturada${suffix} (${videoId}, ${lang || 'sem lang'}, ${text.length} chars)`);
+        return entry;
+    }
+
+    function rememberCaption(url, text, extra) {
+        if (!text || isAutomatedQueryBlock(text) || text.length < 20) return;
+        let videoId = '';
+        let lang = '';
+        try {
+            const parsed = new URL(url, location.href);
+            videoId = parsed.searchParams.get('v') || '';
+            lang = parsed.searchParams.get('tlang') || parsed.searchParams.get('lang') || '';
+        } catch (e) { /* URL relativa inválida */ }
+        if (!videoId && extra) {
+            const fromBody = String(extra).match(/(?:^|[?&])v=([a-zA-Z0-9_-]{11})/);
+            if (fromBody) videoId = fromBody[1];
+        }
+        if (!videoId && subframeConfig?.videoId) {
+            videoId = subframeConfig.videoId;
+        }
+        if (!videoId) {
+            try { videoId = new URL(location.href).searchParams.get('v') || ''; } catch (e) { videoId = ''; }
+        }
+        if (!videoId) return;
+
+        const entry = storeCaption(videoId, lang, text);
+        if (entry && subframeConfig) {
+            try {
+                window.parent.postMessage({
+                    source: 'yt-transcript-frame',
+                    type: 'caption',
+                    token: subframeConfig.token,
+                    videoId,
+                    lang: entry.lang,
+                    body: entry.body,
+                }, window.location.origin);
+            } catch (e) { /* janela pai indisponível */ }
+        }
     }
 
     function cachedCaption(videoId, targetLang) {
@@ -626,14 +666,50 @@
     }
 
     function choosePlayerTrack(tracks, targetLang) {
+        if (!Array.isArray(tracks) || !tracks.length) return null;
         const codeOf = (track) => track?.languageCode || track?.language || '';
-        let pool = tracks;
+        const isManual = (track) => track?.kind !== 'asr';
+        const isDefaultTrack = (track) => Boolean(track?.isDefault || track?.is_default);
+        const labelOf = (track) => String(
+            track?.displayName || track?.name?.simpleText || track?.name || ''
+        ).toLowerCase();
+        const isAutoDubbed = (track) => {
+            const label = labelOf(track);
+            return label.includes('dub') || label.includes('dubl') || label.includes('auto-translated');
+        };
+
         if (targetLang) {
             const matches = tracks.filter(track => langMatches(codeOf(track), targetLang));
             if (!matches.length) return null;
-            pool = matches;
+            return matches.find(isManual) || matches.find(isDefaultTrack) || matches[0] || null;
         }
-        return pool.find(track => track.kind !== 'asr') || pool[0] || null;
+
+        const nonDubbed = tracks.filter(track => !isAutoDubbed(track));
+        const activePool = nonDubbed.length ? nonDubbed : tracks;
+
+        const defaultManual = activePool.find(track => isDefaultTrack(track) && isManual(track));
+        if (defaultManual) return defaultManual;
+
+        const defaultAny = activePool.find(isDefaultTrack);
+        if (defaultAny) return defaultAny;
+
+        const pageLang = String(document.documentElement?.lang || 'pt').split('-')[0].toLowerCase();
+        const preferredLangs = Array.from(new Set([pageLang, 'pt', 'en'].filter(Boolean)));
+
+        for (const lang of preferredLangs) {
+            const manualPref = activePool.find(track => isManual(track) && langMatches(codeOf(track), lang));
+            if (manualPref) return manualPref;
+        }
+
+        const anyManual = activePool.find(isManual);
+        if (anyManual) return anyManual;
+
+        for (const lang of preferredLangs) {
+            const asrPref = activePool.find(track => langMatches(codeOf(track), lang));
+            if (asrPref) return asrPref;
+        }
+
+        return activePool[0] || null;
     }
 
     async function readPlayerTracks(player, videoId, targetLang) {
@@ -661,6 +737,19 @@
         return { error: null, segments, lang: cached.lang || targetLang || 'unknown' };
     }
 
+    function findPlayerForVideo(videoId) {
+        const candidates = ['movie_player', 'inline-preview-player', 'c4-player'];
+        for (const id of candidates) {
+            const player = document.getElementById(id);
+            if (!player || typeof player.setOption !== 'function') continue;
+            const playingId = player.getVideoData?.()?.video_id;
+            if (playingId && playingId === videoId) {
+                return player;
+            }
+        }
+        return null;
+    }
+
     /**
      * Pede a faixa ao player da página. O player faz o POST/GET em /api/timedtext
      * com o pot da sessão; a gente só lê a resposta. Sem esse token o YouTube
@@ -674,20 +763,16 @@
             return hit;
         }
 
-        const player = document.getElementById('movie_player');
-        if (!player || typeof player.setOption !== 'function') {
-            throw new Error('player do vídeo não está pronto');
-        }
-        const playingId = player.getVideoData?.().video_id;
-        if (playingId && playingId !== videoId) {
-            throw new Error('o player está em outro vídeo');
+        const player = findPlayerForVideo(videoId);
+        if (!player) {
+            throw new Error('vídeo não está carregado no player da página');
         }
 
         let tracks = await readPlayerTracks(player, videoId, targetLang);
         let early = segmentsFromCache(videoId, targetLang);
         if (early) return early;
         if (!tracks.length) {
-            const ccButton = document.querySelector('.ytp-subtitles-button');
+            const ccButton = player.querySelector('.ytp-subtitles-button');
             if (ccButton && ccButton.getAttribute('aria-pressed') !== 'true') {
                 // Ligar o CC faz o player baixar a legenda sozinho; só esperamos a captura.
                 const pendingCc = waitForCaption(videoId, targetLang, 8000).catch(() => null);
@@ -732,7 +817,347 @@
         return { error: null, segments, lang };
     }
 
+    async function driveSubframePlayer({ token, videoId, targetLang }) {
+        function notifyParent(type, extra = {}) {
+            try {
+                window.parent.postMessage({
+                    source: 'yt-transcript-frame',
+                    type,
+                    token,
+                    videoId,
+                    ...extra
+                }, window.location.origin);
+            } catch (e) { /* janela pai indisponível */ }
+        }
+
+        function forceMuteAll(player) {
+            try { player?.mute?.(); } catch (e) { /* ignore */ }
+            try {
+                const videos = document.querySelectorAll('video');
+                for (const v of videos) {
+                    if (!v.muted) v.muted = true;
+                    if (v.volume !== 0) v.volume = 0;
+                }
+            } catch (e) { /* ignore */ }
+        }
+
+        function readInitialPlayerResponse() {
+            if (window.ytInitialPlayerResponse && typeof window.ytInitialPlayerResponse === 'object') {
+                return window.ytInitialPlayerResponse;
+            }
+            try {
+                const rawEmbedded = getYtcfgValue('PLAYER_VARS')?.embedded_player_response;
+                if (rawEmbedded) {
+                    return typeof rawEmbedded === 'string' ? JSON.parse(rawEmbedded) : rawEmbedded;
+                }
+            } catch (e) { /* ignore */ }
+            return null;
+        }
+
+        function detectEmbedError() {
+            const resp = readInitialPlayerResponse();
+            const status = resp?.playabilityStatus?.status;
+            if (status && status !== 'OK') {
+                const reason = resp?.playabilityStatus?.reason
+                    || resp?.playabilityStatus?.errorScreen?.playerErrorMessageRenderer?.reason?.simpleText
+                    || status;
+                return String(reason);
+            }
+            const errEl = document.querySelector('.ytp-error');
+            if (errEl) {
+                const style = window.getComputedStyle(errEl);
+                if (style.display !== 'none' && style.visibility !== 'hidden') {
+                    const reasonText = errEl.querySelector('.ytp-error-content-wrap-reason, .ytp-error-content-wrap-subreason')?.textContent?.trim();
+                    return reasonText || 'player error';
+                }
+            }
+            return null;
+        }
+
+        const muteTimer = setInterval(() => {
+            forceMuteAll(document.getElementById('movie_player'));
+        }, 150);
+
+        try {
+            if (document.readyState === 'loading') {
+                await new Promise(resolve => {
+                    document.addEventListener('DOMContentLoaded', resolve, { once: true });
+                });
+            }
+
+            let player = null;
+            for (let attempt = 0; attempt < 50; attempt++) {
+                const candidate = document.getElementById('movie_player');
+                forceMuteAll(candidate);
+
+                if (segmentsFromCache(videoId, targetLang)) {
+                    try { candidate?.pauseVideo?.(); } catch (e) { /* ignore */ }
+                    return;
+                }
+
+                const embedErr = detectEmbedError();
+                if (embedErr) {
+                    notifyParent('embed-error', { reason: embedErr });
+                    return;
+                }
+
+                if (candidate && typeof candidate.setOption === 'function') {
+                    player = candidate;
+                    break;
+                }
+                await sleep(200);
+            }
+
+            if (!player) {
+                notifyParent('error', { reason: 'player do subframe não carregou' });
+                return;
+            }
+
+            try {
+                player.addEventListener?.('onError', (code) => {
+                    notifyParent('embed-error', { reason: `player error ${code}` });
+                });
+            } catch (e) { /* ignore */ }
+
+            forceMuteAll(player);
+
+            // Aguardar playback realmente iniciar para garantir inicialização de legendas e pot
+            for (let playAttempt = 0; playAttempt < 20; playAttempt++) {
+                forceMuteAll(player);
+
+                if (segmentsFromCache(videoId, targetLang)) {
+                    try { player.pauseVideo?.(); } catch (e) { /* ignore */ }
+                    return;
+                }
+
+                const embedErr = detectEmbedError();
+                if (embedErr) {
+                    notifyParent('embed-error', { reason: embedErr });
+                    return;
+                }
+
+                const state = player.getPlayerState?.();
+                if (state === 1 || state === 3) break;
+
+                try { player.playVideo?.(); } catch (e) { /* ignore */ }
+                if (playAttempt >= 1) {
+                    const largePlayBtn = player.querySelector('.ytp-large-play-button');
+                    if (largePlayBtn) {
+                        const btnStyle = window.getComputedStyle(largePlayBtn);
+                        if (btnStyle.display !== 'none' && btnStyle.visibility !== 'hidden') {
+                            try { largePlayBtn.click(); } catch (e) { /* ignore */ }
+                        }
+                    }
+                }
+                await sleep(200);
+            }
+
+            const initResp = readInitialPlayerResponse();
+            let tracks = await readPlayerTracks(player, videoId, targetLang);
+            if (segmentsFromCache(videoId, targetLang)) {
+                try { player.pauseVideo?.(); } catch (e) { /* ignore */ }
+                return;
+            }
+
+            if (!tracks.length) {
+                const ccButton = player.querySelector('.ytp-subtitles-button');
+                if (ccButton && ccButton.getAttribute('aria-pressed') !== 'true') {
+                    const ccStyle = window.getComputedStyle(ccButton);
+                    if (ccStyle.display !== 'none') {
+                        const pendingCc = waitForCaption(videoId, targetLang, 4000).catch(() => null);
+                        ccButton.click();
+                        tracks = await readPlayerTracks(player, videoId, targetLang);
+                        if (!segmentsFromCache(videoId, targetLang) && !tracks.length) {
+                            await pendingCc;
+                        }
+                    }
+                }
+            }
+
+            if (segmentsFromCache(videoId, targetLang)) {
+                try { player.pauseVideo?.(); } catch (e) { /* ignore */ }
+                return;
+            }
+
+            if (!tracks.length) {
+                const embedErr = detectEmbedError();
+                if (embedErr) {
+                    notifyParent('embed-error', { reason: embedErr });
+                    return;
+                }
+                const initTracks = initResp?.captions?.playerCaptionsTracklistRenderer?.captionTracks || [];
+                if (initTracks.length > 0) {
+                    const initTrack = choosePlayerTrack(initTracks, targetLang);
+                    const chosen = initTrack || choosePlayerTrack(initTracks, '');
+                    if (chosen) {
+                        try { player.loadModule?.('captions'); } catch (e) { /* módulo opcional */ }
+                        const pendingInit = waitForCaption(videoId, chosen.languageCode || targetLang, 6000).catch(() => null);
+                        try {
+                            player.setOption('captions', 'track', { languageCode: chosen.languageCode });
+                        } catch (e) { /* ignore */ }
+                        await pendingInit;
+                        try { player.pauseVideo?.(); } catch (e) { /* ignore */ }
+
+                        if (initTrack && segmentsFromCache(videoId, targetLang)) {
+                            return;
+                        }
+                        if (!initTrack) {
+                            notifyParent('no-track', { reason: `sem faixa ${targetLang}` });
+                            return;
+                        }
+                    }
+                }
+                if (initResp?.playabilityStatus?.status === 'OK' && !initTracks.length) {
+                    notifyParent('no-captions', { reason: 'vídeo sem legendas' });
+                    return;
+                }
+                notifyParent('error', { reason: 'player sem faixas de legenda' });
+                return;
+            }
+
+            const track = choosePlayerTrack(tracks, targetLang);
+            if (track) {
+                const pending = waitForCaption(videoId, track.languageCode || targetLang, 8000);
+                player.setOption('captions', 'track', track);
+                await pending;
+                try { player.pauseVideo?.(); } catch (e) { /* ignore */ }
+                return;
+            }
+
+            // targetLang solicitado não existe: pré-aquecer cache com a faixa padrão antes de notificar no-track
+            if (!captionCache.get(videoId)?.latest?.body) {
+                const fallbackTrack = choosePlayerTrack(tracks, '');
+                if (fallbackTrack) {
+                    const pendingFallback = waitForCaption(videoId, fallbackTrack.languageCode || '', 5000).catch(() => null);
+                    player.setOption('captions', 'track', fallbackTrack);
+                    await pendingFallback;
+                }
+            }
+            try { player.pauseVideo?.(); } catch (e) { /* ignore */ }
+            notifyParent('no-track', { reason: `sem faixa ${targetLang}` });
+        } catch (err) {
+            if (!segmentsFromCache(videoId, targetLang)) {
+                notifyParent('error', { reason: err?.message || 'erro no player do subframe' });
+            }
+        } finally {
+            clearInterval(muteTimer);
+        }
+    }
+
+    function fetchViaHiddenPlayerFrame(videoId, targetLang, mode = 'embed') {
+        console.log(`[YT-Transcript] === Player oculto (${mode} com pot) ===`);
+        const hit = segmentsFromCache(videoId, targetLang);
+        if (hit) {
+            console.log(`[YT-Transcript] cache do player: ${hit.segments.length} segs`);
+            return Promise.resolve(hit);
+        }
+
+        const token = `${Math.random().toString(36).slice(2)}_${Date.now()}`;
+        const isWatch = mode === 'watch';
+        const timeoutMs = isWatch ? 18000 : 12000;
+        const url = isWatch
+            ? `https://www.youtube.com/watch?v=${videoId}`
+            : `https://www.youtube.com/embed/${videoId}?autoplay=1&mute=1&cc_load_policy=1&controls=0&disablekb=1&fs=0&rel=0&playsinline=1&enablejsapi=1`;
+
+        return new Promise((resolve, reject) => {
+            const iframe = document.createElement('iframe');
+            iframe.name = `${SUBFRAME_PREFIX}${token}:${videoId}:${targetLang || ''}`;
+            iframe.style.cssText = 'position:fixed;bottom:0;right:0;width:240px;height:135px;opacity:0.001;pointer-events:none;border:0;z-index:-2147483648;';
+            iframe.referrerPolicy = 'strict-origin-when-cross-origin';
+            iframe.setAttribute('aria-hidden', 'true');
+            iframe.setAttribute('tabindex', '-1');
+            iframe.allow = 'autoplay; encrypted-media';
+
+            let settled = false;
+            let timer = null;
+
+            function parentCaptionWaiter(vid) {
+                if (vid !== videoId) return false;
+                const cached = segmentsFromCache(videoId, targetLang);
+                if (cached) {
+                    finishResolve(cached);
+                    return true;
+                }
+                return false;
+            }
+
+            function cleanup() {
+                clearTimeout(timer);
+                window.removeEventListener('message', onMessage);
+                captionWaiters = captionWaiters.filter(w => w !== parentCaptionWaiter);
+                iframe.remove();
+            }
+
+            function finishResolve(result) {
+                if (settled) return;
+                settled = true;
+                cleanup();
+                resolve(result);
+            }
+
+            function finishReject(reason, code) {
+                if (settled) return;
+                settled = true;
+                cleanup();
+                const err = new Error(reason);
+                if (code) err.code = code;
+                reject(err);
+            }
+
+            function onMessage(event) {
+                if (event.origin !== window.location.origin) return;
+                const data = event.data;
+                if (!data || data.source !== 'yt-transcript-frame' || data.token !== token) return;
+
+                if (data.type === 'caption') {
+                    storeCaption(data.videoId || videoId, data.lang || '', data.body, 'subframe');
+                    const cached = segmentsFromCache(videoId, targetLang);
+                    if (cached) {
+                        finishResolve(cached);
+                    }
+                    return;
+                }
+
+                if (data.type === 'embed-error' || data.type === 'no-captions' || data.type === 'no-track' || data.type === 'error') {
+                    const cached = segmentsFromCache(videoId, targetLang);
+                    if (cached) {
+                        finishResolve(cached);
+                        return;
+                    }
+                    finishReject(data.reason || data.type, data.type);
+                }
+            }
+
+            timer = setTimeout(() => {
+                const cached = segmentsFromCache(videoId, targetLang);
+                if (cached) {
+                    finishResolve(cached);
+                } else {
+                    finishReject(`player oculto (${mode}) timeout`, 'timeout');
+                }
+            }, timeoutMs);
+
+            captionWaiters.push(parentCaptionWaiter);
+            window.addEventListener('message', onMessage);
+            iframe.src = url;
+            (document.body || document.documentElement).appendChild(iframe);
+        });
+    }
+
     function buildInnertubeContext() {
+        const rawContext = getYtcfgValue('INNERTUBE_CONTEXT');
+        if (rawContext && typeof rawContext === 'object' && rawContext.client) {
+            const context = JSON.parse(JSON.stringify(rawContext));
+            if (!context.client.clientVersion) {
+                context.client.clientVersion = getClientVersion();
+            }
+            const visitorData = getVisitorData();
+            if (visitorData && !context.client.visitorData) {
+                context.client.visitorData = visitorData;
+            }
+            return context;
+        }
+
         const context = {
             client: {
                 clientName: 'WEB',
@@ -754,11 +1179,18 @@
     async function buildInnertubeHeaders() {
         const headers = {
             'Content-Type': 'application/json',
-            'X-Youtube-Client-Name': '1',
+            'X-Origin': window.location.origin,
+            'X-Youtube-Client-Name': String(getYtcfgValue('INNERTUBE_CONTEXT_CLIENT_NAME') || '1'),
             'X-Youtube-Client-Version': getClientVersion(),
         };
         const sapisidHash = await generateSapisidHash();
-        if (sapisidHash) headers.Authorization = `SAPISIDHASH ${sapisidHash}`;
+        if (sapisidHash) {
+            headers.Authorization = `SAPISIDHASH ${sapisidHash}`;
+            headers['X-Goog-AuthUser'] = String(getYtcfgValue('SESSION_INDEX') ?? '0');
+            headers['X-Youtube-Bootstrap-Logged-In'] = 'true';
+        }
+        const sessionId = getDelegatedSessionId();
+        if (sessionId) headers['X-Goog-PageId'] = sessionId;
         const visitorData = getVisitorData();
         if (visitorData) headers['X-Goog-Visitor-Id'] = visitorData;
         return headers;
@@ -1023,32 +1455,56 @@
     // ==================== ORQUESTRADOR ====================
 
     async function fetchTranscript(videoId, targetLang) {
-        console.log(`[YT-Transcript] ========================================`);
-        console.log(`[YT-Transcript] Video: ${videoId} | Lang: ${targetLang || 'any'}`);
-        console.log(`[YT-Transcript] Page: ${window.location.href}`);
-        console.log(`[YT-Transcript] Version: ${getClientVersion()}`);
-        console.log(`[YT-Transcript] ========================================`);
-
-        const strategies = [
-            { name: 'Player (pot da sessão)', fn: () => fetchViaPlayerCaptions(videoId, targetLang) },
-            { name: 'Painel get_transcript', fn: () => fetchViaEngagementTranscript(videoId, targetLang) },
-        ];
-
-        for (const strategy of strategies) {
-            try {
-                console.log(`[YT-Transcript] Tentando: ${strategy.name}...`);
-                const result = await strategy.fn();
-                if (result?.segments?.length > 0) {
-                    console.log(`[YT-Transcript] ✅ "${strategy.name}": ${result.segments.length} segmentos`);
-                    return result;
-                }
-            } catch (e) {
-                console.warn(`[YT-Transcript] ❌ "${strategy.name}": ${e.message}`);
-            }
+        const inflightKey = `${videoId}:${(targetLang || '').toLowerCase()}`;
+        const existing = inFlightTranscripts.get(inflightKey);
+        if (existing) {
+            return existing;
         }
 
-        console.error('[YT-Transcript] ❌❌❌ TODAS falharam');
-        return { error: 'Nenhuma estratégia conseguiu obter a transcrição', segments: [] };
+        const promise = (async () => {
+            console.log(`[YT-Transcript] ========================================`);
+            console.log(`[YT-Transcript] Video: ${videoId} | Lang: ${targetLang || 'any'}`);
+            console.log(`[YT-Transcript] Page: ${window.location.href}`);
+            console.log(`[YT-Transcript] Version: ${getClientVersion()}`);
+            console.log(`[YT-Transcript] ========================================`);
+
+            const strategies = [
+                { name: 'Player (pot da sessão)', fn: () => fetchViaPlayerCaptions(videoId, targetLang) },
+                { name: 'Player oculto (watch com pot)', fn: () => fetchViaHiddenPlayerFrame(videoId, targetLang, 'watch') },
+                { name: 'Player oculto (embed com pot)', fn: () => fetchViaHiddenPlayerFrame(videoId, targetLang, 'embed'), skipIfTerminal: true },
+            ];
+
+            let terminalReason = null;
+            for (const strategy of strategies) {
+                if (terminalReason && strategy.skipIfTerminal) {
+                    console.log(`[YT-Transcript] Pulando "${strategy.name}": ${terminalReason}`);
+                    continue;
+                }
+                try {
+                    console.log(`[YT-Transcript] Tentando: ${strategy.name}...`);
+                    const result = await strategy.fn();
+                    if (result?.segments?.length > 0) {
+                        console.log(`[YT-Transcript] ✅ "${strategy.name}": ${result.segments.length} segmentos`);
+                        return result;
+                    }
+                } catch (e) {
+                    console.warn(`[YT-Transcript] ❌ "${strategy.name}": ${e.message}`);
+                    if (e.code === 'no-captions' || e.code === 'no-track') {
+                        terminalReason = e.message;
+                    }
+                }
+            }
+
+            console.error('[YT-Transcript] ❌❌❌ TODAS falharam');
+            return { error: terminalReason || 'Nenhuma estratégia conseguiu obter a transcrição', segments: [] };
+        })();
+
+        inFlightTranscripts.set(inflightKey, promise);
+        try {
+            return await promise;
+        } finally {
+            inFlightTranscripts.delete(inflightKey);
+        }
     }
 
     window.__youtubeTranscriptFetch = fetchTranscript;
@@ -1290,5 +1746,5 @@
         }
     });
 
-    console.log('[YT-Transcript] 🚀 MAIN world ready (4 strategies + local summarizer and translator listeners)');
+    console.log('[YT-Transcript] 🚀 MAIN world ready v2 (player + embed/watch com pot + local AI)');
 })();

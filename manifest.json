@@ -42,7 +42,8 @@
       "matches": ["*://*.youtube.com/*"],
       "js": ["youtube-transcript-page.js"],
       "world": "MAIN",
-      "run_at": "document_start"
+      "run_at": "document_start",
+      "all_frames": true
     },
     {
       "matches": ["<all_urls>"],

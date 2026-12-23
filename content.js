@@ -562,22 +562,122 @@ function addSummaryIcons() {
 
 
 
+// Copia texto para o clipboard com fallback síncrono quando o documento não está focado
+async function copyTextToClipboard(text) {
+  if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch (err) {
+      console.warn('[SmartCaptions] navigator.clipboard.writeText falhou, tentando fallback:', err?.message || err);
+    }
+  }
+
+  try {
+    const textarea = document.createElement('textarea');
+    textarea.value = text;
+    textarea.setAttribute('readonly', '');
+    textarea.style.cssText = 'position:fixed;left:-9999px;top:0;opacity:0;pointer-events:none;';
+    (document.body || document.documentElement).appendChild(textarea);
+    textarea.select();
+    textarea.setSelectionRange(0, text.length);
+    const copied = typeof document.execCommand === 'function' ? document.execCommand('copy') : false;
+    textarea.remove();
+    return copied;
+  } catch (fallbackErr) {
+    console.error('[SmartCaptions] Fallback de cópia para clipboard falhou:', fallbackErr);
+    return false;
+  }
+}
+
+function extractVideoIdFromContainer(container, thumbnailSelector) {
+  let thumbnailElement = thumbnailSelector ? container.querySelector(thumbnailSelector) : null;
+  if (!thumbnailElement) {
+    thumbnailElement = container.querySelector("a[href*='/watch?v='], a[href*='watch?v='], .yt-lockup-view-model-wiz__content-image");
+  }
+
+  if (thumbnailElement) {
+    let href = thumbnailElement.href || thumbnailElement.getAttribute("href");
+    if (!href) {
+      const linkEl = thumbnailElement.querySelector("a") || thumbnailElement.closest("a");
+      if (linkEl) {
+        href = linkEl.href || linkEl.getAttribute("href");
+      }
+    }
+    if (href) {
+      const match = href.match(/[?&]v=([^&]+)/);
+      if (match) return match[1];
+    }
+  }
+
+  const watchLink = container.querySelector("a[href*='/watch?v='], a[href*='watch?v=']");
+  if (watchLink) {
+    const href = watchLink.href || watchLink.getAttribute("href");
+    if (href) {
+      const match = href.match(/[?&]v=([^&]+)/);
+      if (match) return match[1];
+    }
+  }
+
+  return null;
+}
+
+function extractTitleFromContainer(container) {
+  // 1. Tentar .ytLockupMetadataViewModelTitle (suporte a ytLockupViewModelWrapper)
+  const titleLink = container.querySelector('.ytLockupMetadataViewModelTitle, [class*="LockupMetadataViewModelTitle"]');
+  if (titleLink) {
+    const titleSpan = titleLink.querySelector('.ytAttributedStringHost, span[role="text"], span') || titleLink;
+    const t = (titleSpan.textContent || titleLink.getAttribute('aria-label') || titleLink.textContent || '').trim();
+    if (t) return t;
+  }
+
+  // 2. Tentar h3[title]
+  const h3Title = container.querySelector('h3[title]');
+  if (h3Title) {
+    const t = (h3Title.getAttribute('title') || '').trim();
+    if (t) return t;
+  }
+
+  // 3. Tentar #video-title
+  const videoTitleEl = container.querySelector('#video-title, #video-title-link');
+  if (videoTitleEl) {
+    const t = (videoTitleEl.getAttribute('title') || videoTitleEl.textContent || '').trim();
+    if (t) return t;
+  }
+
+  // 4. Tentar outros seletores em lockup / view-models
+  const wizTitle = container.querySelector('.yt-lockup-metadata-view-model-wiz__title, .yt-lockup-view-model-wiz__title');
+  if (wizTitle) {
+    const t = (wizTitle.textContent || wizTitle.getAttribute('title') || '').trim();
+    if (t) return t;
+  }
+
+  // 5. Fallback para aria-label em links
+  const anyLink = container.querySelector('a[aria-label]');
+  if (anyLink) {
+    const t = (anyLink.getAttribute('aria-label') || '').trim();
+    if (t) return t;
+  }
+
+  return '';
+}
+
 // Função para processar contêineres de vídeo e adicionar botões Resumo AI
 function processVideoContainers() {
- 
-  // Primeira tentativa: Procurar por vídeos com class="yt-lockup-view-model-wiz"
-  const videoModelContainers = document.querySelectorAll(
-    ".yt-lockup-view-model-wiz:not(.ai-summary-button-added)"
-  );
-  
-  processContainers(videoModelContainers, ".yt-lockup-view-model-wiz__content-image");
 
-  // Segunda tentativa: Procurar por vídeos com ytd-rich-item-renderer
+  // Primeira tentativa (mais externo): Procurar por vídeos com ytd-rich-item-renderer
   const richItemContainers = document.querySelectorAll(
     "ytd-rich-item-renderer:not(.ai-summary-button-added)"
   );
-  
+
   processContainers(richItemContainers, "a[href^='/watch?v=']");
+
+  // Segunda tentativa: Procurar por vídeos com class="yt-lockup-view-model-wiz"
+  const videoModelContainers = document.querySelectorAll(
+    ".yt-lockup-view-model-wiz:not(.ai-summary-button-added)"
+  );
+
+  processContainers(videoModelContainers, ".yt-lockup-view-model-wiz__content-image");
 
   // Terceira tentativa: Procurar por vídeos em yt-horizontal-list-renderer, lockup e ytLockupViewModelWrapper
   const lockupViewModelContainers = document.querySelectorAll(
@@ -589,58 +689,26 @@ function processVideoContainers() {
 
 // Função auxiliar para processar contêineres com um seletor específico de thumbnail
 function processContainers(containers, thumbnailSelector) {
-  
-  containers.forEach((container, index) => {
-    try {
-      
-      // Verificar se já tem o select
-      if (container.querySelector(".ai-summary-select")) {
-        return;
-      }
 
-      // Encontrar o thumbnail associado a este container usando o seletor específico ou fallback
-      let thumbnailElement = container.querySelector(thumbnailSelector);
-      if (!thumbnailElement) {
-        thumbnailElement = container.querySelector("a[href*='/watch?v='], a[href*='watch?v='], .yt-lockup-view-model-wiz__content-image");
+  containers.forEach((container) => {
+    try {
+
+      // Evitar duplicação tanto no container atual quanto em ancestrais/descendentes já processados
+      if (
+        container.classList.contains("ai-summary-button-added") ||
+        container.querySelector(".ai-summary-select, .ai-summary-buttons-container") ||
+        container.closest(".ai-summary-button-added")
+      ) {
+        return;
       }
 
       // Extrair o ID do vídeo do link
-      let videoId = null;
-      
-      if (thumbnailElement) {
-        let href = thumbnailElement.href || thumbnailElement.getAttribute("href");
-        if (!href) {
-          const linkEl = thumbnailElement.querySelector("a") || thumbnailElement.closest("a");
-          if (linkEl) {
-            href = linkEl.href || linkEl.getAttribute("href");
-          }
-        }
-        if (href) {
-          const match = href.match(/[?&]v=([^&]+)/);
-          if (match) {
-            videoId = match[1];
-          }
-        }
-      }
+      const videoId = extractVideoIdFromContainer(container, thumbnailSelector);
 
-      // Se ainda não encontrou o videoId, procurar por qualquer link com watch?v= dentro do container
-      if (!videoId) {
-        const watchLink = container.querySelector("a[href*='/watch?v='], a[href*='watch?v=']");
-        if (watchLink) {
-          const href = watchLink.href || watchLink.getAttribute("href");
-          if (href) {
-            const match = href.match(/[?&]v=([^&]+)/);
-            if (match) {
-              videoId = match[1];
-            }
-          }
-        }
-      }
-      
       if (!videoId) {
         return;
       }
-      
+
 
       // Criar container para os botões
       const buttonsContainer = document.createElement("div");
@@ -668,44 +736,7 @@ function processContainers(containers, thumbnailSelector) {
       `;
 
       // Extrair o título do vídeo a partir do container
-      let thumbnailVideoTitle = '';
-      
-      // 1. Tentar .ytLockupMetadataViewModelTitle (suporte a ytLockupViewModelWrapper)
-      const titleLink = container.querySelector('.ytLockupMetadataViewModelTitle, [class*="LockupMetadataViewModelTitle"]');
-      if (titleLink) {
-        const titleSpan = titleLink.querySelector('.ytAttributedStringHost, span[role="text"], span') || titleLink;
-        thumbnailVideoTitle = (titleSpan.textContent || titleLink.getAttribute('aria-label') || titleLink.textContent || '').trim();
-      }
-
-      // 2. Tentar h3[title]
-      if (!thumbnailVideoTitle) {
-        const h3Title = container.querySelector('h3[title]');
-        if (h3Title) {
-          thumbnailVideoTitle = h3Title.getAttribute('title').trim();
-        }
-      }
-
-      // 3. Tentar #video-title
-      if (!thumbnailVideoTitle) {
-        const videoTitleEl = container.querySelector('#video-title, #video-title-link');
-        if (videoTitleEl) {
-          thumbnailVideoTitle = (videoTitleEl.getAttribute('title') || videoTitleEl.textContent || '').trim();
-        }
-      }
-
-      // 4. Tentar outros seletores em lockup / view-models
-      if (!thumbnailVideoTitle) {
-        const wizTitle = container.querySelector('.yt-lockup-metadata-view-model-wiz__title, .yt-lockup-view-model-wiz__title');
-        if (wizTitle) {
-          thumbnailVideoTitle = (wizTitle.textContent || wizTitle.getAttribute('title') || '').trim();
-        }
-      }
-
-      // 5. Fallback para aria-label em links
-      if (!thumbnailVideoTitle) {
-        const anyLink = container.querySelector('a[aria-label]');
-        if (anyLink) thumbnailVideoTitle = anyLink.getAttribute('aria-label').trim();
-      }
+      const thumbnailVideoTitle = extractTitleFromContainer(container);
 
       // Criar botão "Copiar transcrição (timestamp)"
       const copyTsBtn = document.createElement("button");
@@ -719,12 +750,13 @@ function processContainers(containers, thumbnailSelector) {
 
         if (copyTsBtn.disabled) return;
 
+        const currentVideoId = extractVideoIdFromContainer(container, thumbnailSelector) || videoId;
         const origHtml = copyTsBtn.innerHTML;
         copyTsBtn.disabled = true;
         copyTsBtn.innerHTML = `⏳ Buscando...`;
 
         try {
-          let resolvedTitle = thumbnailVideoTitle;
+          let resolvedTitle = extractTitleFromContainer(container) || thumbnailVideoTitle;
           if (!resolvedTitle) {
             const titleEl = container.querySelector('h3[title], .ytLockupMetadataViewModelTitle, #video-title, a[aria-label]');
             if (titleEl) {
@@ -732,9 +764,9 @@ function processContainers(containers, thumbnailSelector) {
               resolvedTitle = (spanText ? spanText.textContent : (titleEl.getAttribute('title') || titleEl.textContent || '')).trim();
             }
           }
-          if (!resolvedTitle) resolvedTitle = 'Vídeo do YouTube (' + videoId + ')';
+          if (!resolvedTitle) resolvedTitle = 'Vídeo do YouTube (' + currentVideoId + ')';
 
-          const segments = await getVideoTranscriptionWithTimestamps(videoId);
+          const segments = await getVideoTranscriptionWithTimestamps(currentVideoId);
           if (!segments || segments.length === 0) {
             showToast('❌ Nenhuma transcrição encontrada para este vídeo.');
             copyTsBtn.innerHTML = `❌ Sem transcrição`;
@@ -758,8 +790,8 @@ function processContainers(containers, thumbnailSelector) {
             chrome.storage.local.get(['accumulatedTranscripts'], (res) => {
               const currentList = res.accumulatedTranscripts || [];
               currentList.push({
-                id: videoId + '_' + Date.now(),
-                videoId: videoId,
+                id: currentVideoId + '_' + Date.now(),
+                videoId: currentVideoId,
                 title: resolvedTitle,
                 transcriptText: formattedLines,
                 timestamp: Date.now()
@@ -768,9 +800,7 @@ function processContainers(containers, thumbnailSelector) {
               chrome.storage.local.set({ accumulatedTranscripts: currentList }, () => {
                 // Junta todas as transcrições acumuladas e envia para o clipboard (Ctrl + C)
                 const fullText = currentList.map(item => `${item.title}\n${item.transcriptText}`).join('\n\n' + '-'.repeat(40) + '\n\n');
-                if (navigator.clipboard) {
-                  navigator.clipboard.writeText(fullText).catch(console.error);
-                }
+                copyTextToClipboard(fullText).catch(console.error);
                 updateFabBadgeCount(currentList.length);
                 showToast(`📋 Transcrição acumulada na memória! (${currentList.length} no total)`);
 
@@ -782,9 +812,7 @@ function processContainers(containers, thumbnailSelector) {
               });
             });
           } else {
-            if (navigator.clipboard) {
-              await navigator.clipboard.writeText(transcriptBlock);
-            }
+            await copyTextToClipboard(transcriptBlock);
             showToast(`📋 Transcrição copiada!`);
             copyTsBtn.innerHTML = `✅ Copiado!`;
             setTimeout(() => {
@@ -825,7 +853,9 @@ function processContainers(containers, thumbnailSelector) {
         // Resetar o select para o placeholder
         aiSelect.value = "";
 
-        showPresetSelector(videoId, platform, thumbnailVideoTitle, aiSelect);
+        const currentVideoId = extractVideoIdFromContainer(container, thumbnailSelector) || videoId;
+        const currentTitle = extractTitleFromContainer(container) || thumbnailVideoTitle;
+        showPresetSelector(currentVideoId, platform, currentTitle, aiSelect);
       });
 
       // Impedir que o click do select propague para o link do YouTube
